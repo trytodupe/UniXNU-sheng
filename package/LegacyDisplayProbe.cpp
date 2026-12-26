@@ -18,8 +18,9 @@
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
-extern "C" void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp") __attribute__((weak_import));
-extern "C" IOService *sheng_external_display_allocate(void) __attribute__((weak_import));
+extern "C" __attribute__((weak)) void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp");
+extern "C" __attribute__((weak)) void sheng_external_display_static_init(void) {}
+extern "C" __attribute__((weak)) IOService *sheng_external_display_allocate(void) { return nullptr; }
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_gop_presenter_create(void);
 static IOService *pendingLegacyDisplay;
@@ -512,7 +513,7 @@ void native_legacy_display_probe(void) {
     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!handle){native_legacy_display_checkpoint();return;}
     native_legacy_display_static_init();
-    {unsigned dpLvl=0;if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u && &sheng_external_display_static_init)sheng_external_display_static_init();}
+    {unsigned dpLvl=0;if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u)sheng_external_display_static_init();}
     native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
     PE_Video video={};native_legacy_stage=2;
@@ -569,7 +570,6 @@ extern "C" void sheng_display_standby_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dp_probe(void) __attribute__((weak_import));
 extern "C" int sheng_ext_display_attach(void) {
     if (activeExternalDisplay) return 0;
-    if (!&sheng_external_display_allocate) return -1;
     IOService *parent = IOService::getResourceService();
     IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
     if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }
