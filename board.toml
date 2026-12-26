@@ -14,7 +14,7 @@
 
 
 ["userdata"]
-"first_lba" = 3094592
+"first_lba" = 34350592
 "last_lba" = 64007162
 "lba_bytes" = 4096
 
@@ -93,7 +93,7 @@ tool = "scripts/build-boot-runtime.py"
 target = "ios27"
 build = "24A446"
 gpu_backend = "native"
-data_gib = 215
+data_gib = 92
 skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 wallpapers = ["ipados27", "ipados27-floating"]

@@ -47,17 +47,22 @@ on:
         description: "Required SHA-256 when data_seed_url is supplied"
         type: string
         default: ""
+      runner:
+        description: "GitHub macOS runner label"
+        type: choice
+        options: ["macos-26-intel", "macos-15-intel", "macos-26", "macos-15"]
+        default: "macos-26-intel"
 
 permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
+  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}-${{ inputs.runner }}
   cancel-in-progress: true
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -84,7 +89,7 @@ jobs:
             fi
           }
           UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
+          NATIVEMETAL_REF="91d38c1edbcd3bb5493a34fad80163f6ed2f1b9b"
           EFFECTIVE_PAGE="$PAGE_INPUT"
           case "$OS_INPUT" in
             macos)
@@ -142,8 +147,25 @@ jobs:
           path: uefi-sheng
           submodules: false
 
+      - name: update ShengUfs 16K fixes and target linux partition
+        run: |
+          git -C device/drivers/ShengUfs fetch --depth 1 origin d9cdb02ce0f9a601224612cbbc791dc71c101801
+          git -C device/drivers/ShengUfs checkout d9cdb02ce0f9a601224612cbbc791dc71c101801
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('device/drivers/ShengUfs/RootLayout.h')
+          text = path.read_text()
+          old = 'static const char wanted[] = "userdata";'
+          new = 'static const char wanted[] = "linux";'
+          assert old in text, f'Expected {old!r} in {path}'
+          path.write_text(text.replace(old, new, 1))
+          print('Updated ShengUfs to d9cdb02ce0 and patched RootLayout.h to target GPT partition "linux".')
+          PY
+
       - name: select Xcode
         run: |
+          uname -a
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
           XCODE_DEV=""
           if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
             XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
@@ -162,21 +184,92 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
+          ARCH=$(uname -m)
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          EXTRA_BIN="$(pwd)/extra-bin"
+          mkdir -p "$TOOLCHAIN_DIR" "$EXTRA_BIN"
+
+          if [ "$ARCH" = "x86_64" ]; then
+            echo "=== Installing prebuilt LLVM 21.1.8 (conda-forge osx-64) ==="
+            curl -fsSL "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64" \
+              -o /tmp/micromamba
+            chmod +x /tmp/micromamba
+            /tmp/micromamba create -y -p /tmp/llvm21 -c conda-forge --override-channels \
+              clang=21.1.8 lld=21.1.8 llvm-tools=21.1.8
+            for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+              ln -sf "/tmp/llvm21/bin/$name" "$TOOLCHAIN_DIR/$name"
+            done
+            ln -sf "/tmp/llvm21/bin/llvm-objcopy" "$EXTRA_BIN/llvm-objcopy"
+            mkdir -p /usr/local/opt
+            [ -e /usr/local/opt/llvm ] || ln -sf /tmp/llvm21 /usr/local/opt/llvm
+            [ -e /usr/local/opt/lld ] || ln -sf /tmp/llvm21 /usr/local/opt/lld
+            printf 'static void f(void) {}\n' > /tmp/objcopy_test.c
+            clang -c /tmp/objcopy_test.c -o /tmp/objcopy_test.o
+            "$EXTRA_BIN/llvm-objcopy" --remove-section=__DATA,__mod_init_func --globalize-symbol=_f /tmp/objcopy_test.o /tmp/objcopy_test.out.o
+            rm -f /tmp/objcopy_test.c /tmp/objcopy_test.o /tmp/objcopy_test.out.o
+
+            echo "=== Installing prebuilt ipsw, glslang, ninja ==="
+            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz" \
+              -o /tmp/ipsw.tar.gz
+            mkdir -p /tmp/ipsw
+            tar -xzf /tmp/ipsw.tar.gz -C /tmp/ipsw
+            rm -f /tmp/ipsw.tar.gz
+            find /tmp/ipsw -name ipsw -type f -exec cp {} "$EXTRA_BIN/ipsw" \;
+
+            curl -fsSL "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" \
+              -o /tmp/glslang.tar.gz
+            mkdir -p /tmp/glslang
+            tar -xzf /tmp/glslang.tar.gz -C /tmp/glslang
+            rm -f /tmp/glslang.tar.gz
+            find /tmp/glslang -path '*/bin/*' \( -type f -o -type l \) -exec cp -P {} "$EXTRA_BIN/" \;
+            [ -x "$EXTRA_BIN/glslangValidator" ] || ln -sf glslang "$EXTRA_BIN/glslangValidator"
+
+            if ! command -v ninja >/dev/null; then
+              curl -fsSL "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip" -o /tmp/ninja.zip
+              unzip -qo /tmp/ninja.zip -d "$EXTRA_BIN"
+              rm -f /tmp/ninja.zip
+            fi
+            chmod +x "$EXTRA_BIN/"*
+            if ! command -v rustup >/dev/null; then
+              curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            fi
+
+            BREW_NEED=()
+            command -v dtc >/dev/null && command -v fdtget >/dev/null && command -v fdtput >/dev/null || BREW_NEED+=(dtc)
+            command -v mformat >/dev/null && command -v mcopy >/dev/null || BREW_NEED+=(mtools)
+            command -v cmake >/dev/null || BREW_NEED+=(cmake)
+            command -v pkg-config >/dev/null || BREW_NEED+=(pkgconf)
+            command -v unifdef >/dev/null || BREW_NEED+=(unifdef)
+            command -v zstd >/dev/null || BREW_NEED+=(zstd)
+            [ -f /usr/local/opt/openssl@3/include/openssl/evp.h ] || BREW_NEED+=(openssl@3)
+            [ -x /usr/local/opt/bison/bin/bison ] || BREW_NEED+=(bison)
+            if [ ${#BREW_NEED[@]} -gt 0 ]; then
+              echo "=== Installing remaining lightweight tools via brew: ${BREW_NEED[*]} ==="
+              brew install "${BREW_NEED[@]}"
+            fi
+            BISON_PREFIX=$(brew --prefix bison)
+            export PATH="$EXTRA_BIN:$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
+            {
+              echo "$EXTRA_BIN"
+              echo "$HOME/.cargo/bin"
+              echo "$BISON_PREFIX/bin"
+            } >> "$GITHUB_PATH"
+          else
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+            LLVM_PREFIX=$(brew --prefix llvm)
+            LLD_PREFIX=$(brew --prefix lld)
+            BISON_PREFIX=$(brew --prefix bison)
+            export PATH="$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
+            {
+              echo "$HOME/.cargo/bin"
+              echo "$BISON_PREFIX/bin"
+            } >> "$GITHUB_PATH"
+            for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+            done
+            ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          fi
+
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
@@ -195,10 +288,9 @@ jobs:
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
 
-          # Fail fast, naming the tool, before building.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw unifdef zstd; do
+                   mformat mcopy ipsw unifdef zstd glslangValidator llvm-objcopy; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
@@ -246,7 +338,7 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-linux-92g-70b1069
 
       - name: prepare preserved Data seed
         if: steps.refs.outputs.uses_seed == 'true'
@@ -274,6 +366,50 @@ jobs:
               path.write_bytes(data)
           if not path.is_file() and os.environ['INIT_DATA'] != 'true':
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
+          PY
+
+      - name: prepare verified-root policies (iPadOS 27)
+        if: inputs.os == '27'
+        working-directory: UniXNU
+        env:
+          DEFCONFIG: ${{ steps.refs.outputs.cfg_dir }}_defconfig
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os 27
+          ./unixnu fetch --os 27
+          python3 ../device/scripts/extract-files.py --device ../device
+          python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser as cli_parser, prepare
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import disk_blocks, image_size
+
+          ctx = Context(cli_parser().parse_args(['build', 'kernel', '-D', '../device', '--os', '27']))
+          prepare(ctx, ['kernel'])
+          source = Ipsw(ctx)
+          runtime = ctx.work / 'runtime'
+          runtime.mkdir(parents=True, exist_ok=True)
+          policies = ctx.work / 'policies'
+          policies.mkdir(parents=True, exist_ok=True)
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              image = source.disk_image(window['component'])
+              raw = runtime / f'{name}.raw'
+              size = image_size(image)
+              try:
+                  with raw.open('wb') as output:
+                      for block in disk_blocks(image, size):
+                          output.write(block)
+                  volume = ctx.board['root'][name.lower() + '_volume_uuid']
+                  subprocess.run([sys.executable, 'scripts/make-root-policies.py',
+                                  '--tree', str(ctx.tree), '--output', str(policies),
+                                  '--window', f'{name}={raw}:{volume}'], check=True)
+              finally:
+                  raw.unlink(missing_ok=True)
           PY
 
       - name: package
@@ -306,13 +442,36 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
+      - name: build root storage (iPadOS 27)
+        if: inputs.os == '27'
+        working-directory: UniXNU
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', '27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '-D', '../device', '--os', '27', *objects], check=True)
+          PY
+          zstd -T0 -3 --sparse "../$WORK_DIR/userdata/userdata-root.img" -o "../$WORK_DIR/userdata/userdata-root.img.zst"
+          rm -f "../$WORK_DIR/userdata/userdata-root.img"
+          ls -lh "../$WORK_DIR/userdata/userdata-root.img.zst" "../$WORK_DIR/boot/"
+          shasum -a 256 "../$WORK_DIR/userdata/userdata-root.img.zst" "../$WORK_DIR/boot/boot"*.img
+
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
         with:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-linux-92g-70b1069
 
       - name: installation seed backup
         if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
@@ -323,6 +482,18 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+
+      - name: root storage
+        if: inputs.os == '27'
+        uses: actions/upload-artifact@v4
+        with:
+          name: root-storage-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.img.zst
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.json
 
       - name: images
         uses: actions/upload-artifact@v4
