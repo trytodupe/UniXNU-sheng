@@ -188,21 +188,26 @@ jobs:
           mkdir -p "$TOOLCHAIN_DIR" "$EXTRA_BIN"
 
           if [ "$ARCH" = "x86_64" ]; then
-            # Homebrew dropped macOS x86_64 bottles for LLVM/LLD/etc.; use official prebuilt binaries
-            # so Intel macOS runners do not spend hours compiling LLVM from source.
-            echo "=== Installing prebuilt LLVM 19.1.7 (macOS X64) ==="
-            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
-              -o /tmp/llvm.tar.xz
-            mkdir -p /tmp/llvm-extract
-            tar -xJf /tmp/llvm.tar.xz -C /tmp/llvm-extract --strip-components=1
-            rm -f /tmp/llvm.tar.xz
+            # Homebrew dropped macOS x86_64 bottles for LLVM/LLD/etc.; install prebuilt LLVM 21.1.8
+            # from conda-forge via micromamba (LLVM >= 20 is required for Mach-O --globalize-symbol).
+            echo "=== Installing prebuilt LLVM 21.1.8 (conda-forge osx-64) ==="
+            curl -fsSL "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64" \
+              -o /tmp/micromamba
+            chmod +x /tmp/micromamba
+            /tmp/micromamba create -y -p /tmp/llvm21 -c conda-forge --override-channels \
+              clang=21.1.8 lld=21.1.8 llvm-tools=21.1.8
             for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
-              ln -sf "/tmp/llvm-extract/bin/$name" "$TOOLCHAIN_DIR/$name"
+              ln -sf "/tmp/llvm21/bin/$name" "$TOOLCHAIN_DIR/$name"
             done
-            ln -sf "/tmp/llvm-extract/bin/llvm-objcopy" "$EXTRA_BIN/llvm-objcopy"
+            ln -sf "/tmp/llvm21/bin/llvm-objcopy" "$EXTRA_BIN/llvm-objcopy"
             mkdir -p /usr/local/opt
-            [ -e /usr/local/opt/llvm ] || ln -sf /tmp/llvm-extract /usr/local/opt/llvm
-            [ -e /usr/local/opt/lld ] || ln -sf /tmp/llvm-extract /usr/local/opt/lld
+            [ -e /usr/local/opt/llvm ] || ln -sf /tmp/llvm21 /usr/local/opt/llvm
+            [ -e /usr/local/opt/lld ] || ln -sf /tmp/llvm21 /usr/local/opt/lld
+            # Fail fast: verify Mach-O --globalize-symbol support in llvm-objcopy
+            printf 'static void f(void) {}\n' > /tmp/objcopy_test.c
+            clang -c /tmp/objcopy_test.c -o /tmp/objcopy_test.o
+            "$EXTRA_BIN/llvm-objcopy" --remove-section=__DATA,__mod_init_func --globalize-symbol=_f /tmp/objcopy_test.o /tmp/objcopy_test.out.o
+            rm -f /tmp/objcopy_test.c /tmp/objcopy_test.o /tmp/objcopy_test.out.o
 
             echo "=== Installing prebuilt ipsw, glslang, ninja ==="
             curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz" \
