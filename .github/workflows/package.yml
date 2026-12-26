@@ -84,7 +84,7 @@ jobs:
             fi
           }
           UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
+          NATIVEMETAL_REF="13fdbead63070f54d7f0a95dfbbac80874fc1c81"
           EFFECTIVE_PAGE="$PAGE_INPUT"
           case "$OS_INPUT" in
             macos)
@@ -141,6 +141,19 @@ jobs:
           ref: f8cd5789f33614fabee0901fbb512b050efbaa58
           path: uefi-sheng
           submodules: false
+
+      - name: patch ShengUfs target partition to linux
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('device/drivers/ShengUfs/RootLayout.h')
+          text = path.read_text()
+          old = 'static const char wanted[] = "userdata";'
+          new = 'static const char wanted[] = "linux";'
+          assert old in text, f'Expected {old!r} in {path}'
+          path.write_text(text.replace(old, new, 1))
+          print('Patched ShengUfs/RootLayout.h to target GPT partition "linux".')
+          PY
 
       - name: select Xcode
         run: |
@@ -246,7 +259,7 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-linux-92g
 
       - name: prepare preserved Data seed
         if: steps.refs.outputs.uses_seed == 'true'
@@ -274,6 +287,51 @@ jobs:
               path.write_bytes(data)
           if not path.is_file() and os.environ['INIT_DATA'] != 'true':
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
+          PY
+
+      - name: prepare verified-root policies (iPadOS 27)
+        if: inputs.os == '27'
+        working-directory: UniXNU
+        env:
+          DEFCONFIG: ${{ steps.refs.outputs.cfg_dir }}_defconfig
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os 27
+          ./unixnu fetch --os 27
+          python3 ../device/scripts/extract-files.py --device ../device
+          python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 - <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser as cli_parser, prepare
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import disk_blocks, image_size
+
+          ctx = Context(cli_parser().parse_args(['build', 'kernel', '-D', '../device', '--os', '27']))
+          prepare(ctx, ['kernel'])
+          source = Ipsw(ctx)
+          runtime = ctx.work / 'runtime'
+          runtime.mkdir(parents=True, exist_ok=True)
+          policies = ctx.work / 'policies'
+          policies.mkdir(parents=True, exist_ok=True)
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              image = source.disk_image(window['component'])
+              raw = runtime / f'{name}.raw'
+              size = image_size(image)
+              try:
+                  with raw.open('wb') as output:
+                      for block in disk_blocks(image, size):
+                          output.write(block)
+                  volume = ctx.board['root'][name.lower() + '_volume_uuid']
+                  subprocess.run([sys.executable, 'scripts/make-root-policies.py',
+                                  '--tree', str(ctx.tree), '--output', str(policies),
+                                  '--window', f'{name}={raw}:{volume}'], check=True)
+              finally:
+                  raw.unlink(missing_ok=True)
           PY
 
       - name: package
@@ -306,13 +364,36 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
+      - name: build root storage (iPadOS 27)
+        if: inputs.os == '27'
+        working-directory: UniXNU
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', '27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '-D', '../device', '--os', '27', *objects], check=True)
+          PY
+          zstd -T0 -3 --sparse "../$WORK_DIR/userdata/userdata-root.img" -o "../$WORK_DIR/userdata/userdata-root.img.zst"
+          rm -f "../$WORK_DIR/userdata/userdata-root.img"
+          ls -lh "../$WORK_DIR/userdata/userdata-root.img.zst" "../$WORK_DIR/boot/"
+          shasum -a 256 "../$WORK_DIR/userdata/userdata-root.img.zst" "../$WORK_DIR/boot/boot"*.img
+
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
         with:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-linux-92g
 
       - name: installation seed backup
         if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
@@ -323,6 +404,18 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+
+      - name: root storage
+        if: inputs.os == '27'
+        uses: actions/upload-artifact@v4
+        with:
+          name: root-storage-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.img.zst
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.json
 
       - name: images
         uses: actions/upload-artifact@v4
